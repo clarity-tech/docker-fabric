@@ -1,0 +1,16 @@
+# Pinned for a reproducible image.
+#
+# fab-classic is a Python 3 fork of the Fabric 1.14 API. It keeps the
+# `fabric.api` / `fabric.decorators` / `fabric.contrib.files` imports and the
+# `fab task:arg1,arg2` CLI, so the existing deploy fabfiles need no API rewrite.
+#
+# fab-classic pulls paramiko-ng (imports as `paramiko`); 2.9.x supports
+# rsa-sha2 signing (OpenSSH 8.8+). Resolved + smoke-tested 2026-12-19 on
+# python:3.12-slim-bookworm for both linux/amd64 and linux/arm64.
+fab-classic==1.19.2
+paramiko-ng==2.9.0
+cryptography==51.0.1
+bcrypt==5.1.0
+cffi==2.1.1
+pycparser==3.12
+six==1.17.0

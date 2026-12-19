@@ -26,25 +26,42 @@ env:
 
 
 jobs:
+  # Build each architecture on a native runner (no QEMU emulation) and push it
+  # to the registry by digest only (no tags yet). The `merge` job then stitches
+  # the per-arch digests into one multi-arch manifest list.
   build:
-
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            # GitHub-hosted arm64 runner. Swap for a self-hosted arm64 label if
+            # this repo/org does not have arm64 hosted runners available.
+            runner: ubuntu-24.04-arm
     permissions:
       contents: read
       packages: write
-
     steps:
+      - name: Prepare platform name
+        run: |
+          platform=${{ matrix.platform }}
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Extract Docker metadata (labels only)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Login against a Docker registry except on PR
-      # https://github.com/docker/login-action
       - name: Log into registry ${{ env.REGISTRY }}
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -53,53 +70,99 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
-      - name: Extract Docker metadata
+      # Smoke test on the native runner: build once with --load and prove `fab`
+      # can import the Fabric 1.x API the deploy fabfiles use. The push-by-digest
+      # build below reuses these cached layers, so this adds little time. A broken
+      # image fails here (and on PRs, where nothing is pushed) before publish.
+      - name: Smoke test (fab --version, fab -l)
+        run: |
+          docker buildx build --platform ${{ matrix.platform }} --load -t docker-fabric:smoke .
+          docker run --rm docker-fabric:smoke fab --version
+          docker run --rm -v "$PWD/test-fabfile:/app" docker-fabric:smoke fab -l
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Combine the per-arch digests into a single multi-arch manifest list and tag
+  # it. Skipped on PRs (nothing was pushed).
+  merge:
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract Docker metadata (tags)
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          # generate Docker tags based on the following events/attributes
+          # Tagging policy:
+          #   - every build gets an immutable sha-<sha> tag
+          #   - the default branch (master) publishes a MOVABLE `py3` tag
+          #   - a semver git tag (vX.Y.Z) publishes X.Y.Z / X.Y / X and `latest`
+          # `latest` therefore moves ONLY on a release tag, never on every master
+          # push, so downstream pins don't drift under them. The legacy `py2`
+          # image is pinned by digest/tag and is never republished here.
           tags: |
-            type=schedule
             type=ref,event=branch
-            type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=sha
-            type=edge,branch=main
-            type=raw,value=multi
-            type=raw,value=latest
+            type=raw,value=py3,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
-      -
-        name: Build and push
-        uses: docker/build-push-action@v5
+      - name: Log into registry ${{ env.REGISTRY }}
+        uses: docker/login-action@v3
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Build and push Docker image with Buildx (don't push on PR)
-      # https://github.com/docker/build-push-action
-      # - name: Build and push Docker image
-      #   uses: docker/build-push-action@v5
-      #   with:
-      #     context: .
-      #     platforms: linux/amd64
-      #     push: ${{ github.event_name != 'pull_request' }}
-      #     tags: ${{ steps.meta.outputs.tags }}
-      #     labels: ${{ steps.meta.outputs.labels }}
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          # word-splitting of the tag/digest args is intentional (one -t per tag,
+          # one @sha256 ref per arch), so SC2046 does not apply here.
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
 
-      # - name: Build and push Docker image for arm64v8
-      #   uses: docker/build-push-action@v5
-      #   with:
-      #     file: DockerfileARM
-      #     context: .
-      #     platforms: linux/arm64
-      #     push: ${{ github.event_name != 'pull_request' }}
-      #     tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:arm
-      #     labels: ${{ steps.meta.outputs.labels }}
+      - name: Inspect
+        run: |
+          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}

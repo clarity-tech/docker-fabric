@@ -1,77 +1,75 @@
-## Docker Container for Fabric Task runner
+## Docker container for the Fabric task runner
 
-This is a docker container for Python library [Fabric](http://fabfile.org). It can be used with
-to deploy projects with Fabric fabfile.
+A small image for running [Fabric](https://www.fabfile.org) `fabfile.py` deploy
+tasks in CI (GitLab) or locally.
 
-<!-- This image is build on top of the
-[Alpine Linux](http://www.alpinelinux.org/) as base image. -->
+It runs the **Fabric 1.x API on Python 3** via
+[`fab-classic`](https://pypi.org/project/fab-classic/), a Python 3 fork of
+Fabric 1.14. That keeps the classic `fabric.api` / `fabric.decorators` /
+`fabric.contrib.files` imports and the `fab task:arg1,arg2` CLI, so existing
+Fabric-1.x fabfiles run unchanged — while getting off the end-of-life
+Python 2 / Debian buster base (which could no longer be rebuilt).
 
-Python 2.7.18
+### What's inside
 
-The image has following installed versions
-<!-- 
-| Name     | Versions |
-| -------- | -------- |
-| Python   | 3.9.7    |
-| Fabric   | 2.6.0    |
-| Paramiko | 2.7.2    |
-| Invoke   | 1.5.0    |
-| Paramiko Cell  | Content Cell  | -->
+Base image: `python:3.12-slim-bookworm`. Pinned Python packages (see
+`requirements.txt`):
 
-| Package            | Version    |
-|------------------- | -----------|
-|appdirs            | 1.4.3      |
-|bcrypt             | 3.1.7      
-|cffi               | 1.15.0     
-|configparser       | 4.0.2      
-|contextlib2        | 0.6.0.post1
-|cryptography       | 3.3.2      
-|distlib            | 0.3.0      
-|enum34             | 1.1.10     
-|Fabric             | 1.14.1     
-|filelock           | 3.0.12     
-|importlib-metadata | 1.6.0      
-|importlib-resources| 1.4.0      
-|ipaddress          | 1.0.23     
-|paramiko           | 2.8.0      
-|pathlib2           | 2.3.5      
-|pip                | 20.0.2     
-|pycparser          | 2.21       
-|PyNaCl             | 1.4.0      
-|scandir            | 1.10.0     
-|setuptools         | 44.1.0     
-|singledispatch     | 3.4.0.3    
-|six                | 1.14.0     
-|typing             | 3.7.4.1    
-|virtualenv         | 20.0.18    
-|wheel              | 0.34.2     
-|zipp               | 1.2.0      
--------------------------------------
+| Package      | Version |
+|--------------|---------|
+| fab-classic  | 1.19.2  |
+| paramiko-ng  | 2.9.0   |
+| cryptography | 51.0.1  |
+| bcrypt       | 5.1.0   |
 
-pip version 20.0.2
+System tools: `openssh-client` (ssh, ssh-agent), `gosu`, `curl`,
+`ca-certificates`, `zip`, `unzip`, `git`.
 
-## Usage
+### Usage
 
-After pulling the image from registry, go into any project that has a fabfile.py.
-Then run the following commands to run fabric:
+List the Fabric tasks in any project that has a `fabfile.py`:
 
-```
-docker run --rm -it -v "$PWD:/app" ghcr.io/clarity-tech/docker-fabric fab -l
+```sh
+docker run --rm -it -v "$PWD:/app" ghcr.io/clarity-tech/docker-fabric:py3 fab -l
 ```
 
-The above command will list your fabric tasks. You can use the command below to know the fabric version:
+Show the Fabric version:
 
+```sh
+docker run --rm -it -v "$PWD:/app" ghcr.io/clarity-tech/docker-fabric:py3 fab --version
 ```
-docker run --rm -it -v "$PWD:/app" ghcr.io/clarity-tech/docker-fabric fab --version
+
+As a shell alias:
+
+```sh
+alias fab='docker run --rm -it -v "$PWD:/app" ghcr.io/clarity-tech/docker-fabric:py3'
 ```
 
-## TODO
-To use with gitlab ci
+### Tags and pinning
 
-## As an alias
+The GitHub Actions workflow publishes:
 
-You can even create an alias like below in your `.bashrc` or `.zshrc` file depending on your shell:
+| Tag                | When                         | Mutable?                    |
+|--------------------|------------------------------|-----------------------------|
+| `sha-<sha>`        | every build                  | no (immutable)              |
+| `py3`              | push to `master`             | yes (tracks `master`)       |
+| `X.Y.Z` / `X.Y`/`X`| git tag `vX.Y.Z`             | `X.Y.Z` no; `X`, `X.Y` move |
+| `latest`           | git tag `vX.Y.Z` **only**    | yes (moves on release)      |
+| `py2`              | legacy image, retagged once  | frozen; never republished   |
 
-```
-alias fab='docker run --rm -it -v "$PWD:/app" ghcr.io/clarity-tech/docker-fabric'
-```
+`latest` moves **only** on a release tag, not on every `master` push, so
+consumers that reference a tag don't get swapped under them.
+
+**Pin deployments.** For production, pin by **digest**
+(`...@sha256:<digest>`) — a tag is a movable pointer. `py3` / `latest` are
+conveniences for local and non-production use.
+
+`py2` is the frozen end-of-life Python 2 image (`Fabric 1.15.0`,
+`paramiko 2.12.0`, Debian buster), kept only so older pipelines can pin to a
+readable, stable tag during migration. It is not built by this repo anymore.
+
+### CI
+
+A smoke step builds the image and runs `fab -l` against `test-fabfile/` before
+anything is pushed, so an image that can't import the Fabric API is never
+published.
